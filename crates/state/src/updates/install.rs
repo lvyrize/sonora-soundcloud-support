@@ -34,6 +34,10 @@ pub(super) enum Install {
     /// An AppImage, replaced file for file.
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     AppImage(std::path::PathBuf),
+    /// The binary `install-soundcloud.sh` puts in the user's `~/.local/bin`, replaced from the
+    /// release's tarball.
+    #[cfg(target_os = "linux")]
+    Home(std::path::PathBuf),
     /// A package manager or a portable copy, either of which Sonora leaves alone.
     Managed,
 }
@@ -58,6 +62,10 @@ impl Install {
             Self::Bundle(_) => asset.ends_with("-macos.dmg"),
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             Self::AppImage(_) => asset.ends_with(&format!("-{}.AppImage", std::env::consts::ARCH)),
+            #[cfg(target_os = "linux")]
+            Self::Home(_) => {
+                asset == format!("sonora-soundcloud-{}-linux.tar.gz", std::env::consts::ARCH)
+            }
             Self::Managed => false,
         }
     }
@@ -73,6 +81,8 @@ impl Install {
             Self::Bundle(bundle) => swap_bundle(download, bundle),
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             Self::AppImage(image) => swap_image(download, image),
+            #[cfg(target_os = "linux")]
+            Self::Home(binary) => swap_binary(download, binary),
             Self::Managed => anyhow::bail!("a package manager updates this copy of sonora"),
         }
     }
@@ -128,8 +138,28 @@ fn detect() -> Install {
         .filter(|image| image.is_file());
     match image {
         Some(image) if image.parent().is_some_and(writable) => Install::AppImage(image),
+        #[cfg(target_os = "linux")]
+        _ => home().map_or(Install::Managed, Install::Home),
+        #[cfg(not(target_os = "linux"))]
         _ => Install::Managed,
     }
+}
+
+/// The running binary, when it is the one `install-soundcloud.sh` installs: `sonora` in
+/// `$XDG_BIN_HOME` or `~/.local/bin`, which the user can write. A copy built or unpacked anywhere
+/// else is left alone.
+#[cfg(target_os = "linux")]
+fn home() -> Option<std::path::PathBuf> {
+    let binary = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let bin = std::env::var_os("XDG_BIN_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".local/bin"))
+        })?
+        .canonicalize()
+        .ok()?;
+    let installed = binary.file_name()? == "sonora" && binary.parent()? == bin;
+    (installed && writable(&bin)).then_some(binary)
 }
 
 #[cfg(unix)]
@@ -217,6 +247,39 @@ fn swap_image(download: &Path, image: &Path) -> Result<()> {
         start.env_remove(variable);
     }
     relaunch(&mut start)
+}
+
+/// Takes `sonora` out of the release tarball, writes it beside the running binary and renames it
+/// over, then starts it once this one quits. The running binary survives like an AppImage does.
+#[cfg(target_os = "linux")]
+fn swap_binary(download: &Path, binary: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let unpacked = download.with_extension("unpacked");
+    std::fs::create_dir_all(&unpacked).context("cannot make a folder to unpack the update in")?;
+    let status = Command::new("tar")
+        .arg("-xzf")
+        .arg(download)
+        .arg("-C")
+        .arg(&unpacked)
+        .arg("sonora")
+        .status()
+        .context("cannot run tar")?;
+    std::fs::remove_file(download).ok();
+    let fresh = unpacked.join("sonora");
+    if !status.success() || !fresh.is_file() {
+        std::fs::remove_dir_all(&unpacked).ok();
+        anyhow::bail!("the update holds no sonora binary");
+    }
+    let staged = binary.with_file_name(".sonora-update");
+    let copied =
+        std::fs::copy(&fresh, &staged).context("cannot copy the new binary beside the old");
+    std::fs::remove_dir_all(&unpacked).ok();
+    copied?;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+        .context("cannot make the new binary executable")?;
+    std::fs::rename(&staged, binary).context("cannot put the new binary in place")?;
+    relaunch(&mut Command::new(binary))
 }
 
 /// Starts `command` from a shell that first waits for this process to exit, so the new copy

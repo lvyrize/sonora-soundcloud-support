@@ -248,3 +248,8 @@ opt-level = 3
 
 [profile.dev.package.rusty_aac]
 opt-level = 3
+
+# Two GPUI crates with small memory fixes; see third_party/README.md
+[patch."https://github.com/sonorahq/gpui"]
+gpui_linux = { path = "third_party/gpui_linux" }
+gpui_wgpu = { path = "third_party/gpui_wgpu" }

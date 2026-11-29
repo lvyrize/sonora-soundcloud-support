@@ -1,8 +1,13 @@
 //! Letters as filled outlines, so they can turn to follow a curve. Each letter is read from the
 //! bundled Inter faces and cut into triangles once; after that a frame only moves its corners.
-//! The cache lives with the desktop layer and goes when the layer does.
+//! Letters Inter doesn't have, like Japanese, come from an installed font that has them (the one
+//! fontconfig names on Linux, one of the system's own on Windows), mapped rather than read so
+//! only the pages used take memory. The cache lives with the
+//! desktop layer and goes when the layer does.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "linux")]
+use std::process::Command;
 use std::rc::Rc;
 
 use gpui::{Background, Path, PathBuilder, Pixels, Point, Window, point, px};
@@ -22,6 +27,15 @@ impl Weight {
         }
     }
 
+    /// The weight to ask fontconfig for.
+    #[cfg(target_os = "linux")]
+    fn fontconfig(self) -> &'static str {
+        match self {
+            Weight::Regular => "regular",
+            Weight::SemiBold => "demibold",
+        }
+    }
+
     const ALL: [Weight; 2] = [Weight::Regular, Weight::SemiBold];
 }
 
@@ -31,6 +45,7 @@ struct Glyph {
     advance: f32,
     triangles: Vec<[f32; 2]>,
     ring: Vec<[f32; 2]>,
+    glow: Vec<[f32; 2]>,
 }
 
 /// Outline units per em the letters are cut at. The type on the desktop stays under about 40
@@ -38,16 +53,30 @@ struct Glyph {
 const UNITS: f32 = 40.;
 /// How wide the halo ring is, in ems; half of it lies under the letter.
 const RING: f32 = 0.16;
+/// How wide the glow is, a fainter ring past the halo that softens its edge into the wallpaper.
+const GLOW: f32 = 0.36;
 
 /// Which part of a letter to paint.
 #[derive(Clone, Copy)]
 pub enum Part {
     Letter,
     Halo,
+    Glow,
+}
+
+/// An installed font found for letters Inter lacks.
+struct Fallback {
+    weight: Weight,
+    path: String,
+    index: u32,
+    data: memmap2::Mmap,
 }
 
 pub struct Fonts {
     faces: Vec<(Weight, Face<'static>)>,
+    fallbacks: Vec<Fallback>,
+    /// Letters no installed font was found for, so fontconfig is asked once each.
+    missing: HashSet<(Weight, char)>,
     glyphs: HashMap<(Weight, char), Rc<Glyph>>,
 }
 
@@ -62,6 +91,8 @@ impl Fonts {
             .collect();
         (faces.len() == Weight::ALL.len()).then(|| Self {
             faces,
+            fallbacks: Vec::new(),
+            missing: HashSet::new(),
             glyphs: HashMap::new(),
         })
     }
@@ -79,40 +110,62 @@ impl Fonts {
         if let Some(glyph) = self.glyphs.get(&(weight, ch)) {
             return glyph.clone();
         }
-        let face = self.face(weight);
-        let upem = face.units_per_em() as f32;
-        let id = face.glyph_index(ch).or_else(|| face.glyph_index('?'));
-        let advance = id
-            .and_then(|id| face.glyph_hor_advance(id))
-            .map_or(0.5, |advance| advance as f32 / upem);
-        let cut = |builder: PathBuilder| -> Vec<[f32; 2]> {
-            let mut outline = Outline {
-                builder,
-                scale: UNITS / upem,
-                open: false,
-            };
-            if id.and_then(|id| face.outline_glyph(id, &mut outline)).is_none() {
-                return Vec::new();
-            }
-            if outline.open {
-                outline.builder.close();
-            }
-            outline
-                .builder
-                .build()
-                .map(|path| {
-                    path.vertices
-                        .iter()
-                        .map(|v| [f32::from(v.xy_position.x) / UNITS, f32::from(v.xy_position.y) / UNITS])
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let triangles = cut(PathBuilder::fill());
-        let ring = cut(PathBuilder::stroke(px(RING * UNITS)));
-        let glyph = Rc::new(Glyph { advance, triangles, ring });
+        let glyph = Rc::new(match self.face(weight).glyph_index(ch) {
+            Some(_) => cut(self.face(weight), ch),
+            None => match self.fallback(ch, weight) {
+                Some(face) => cut(&face, ch),
+                // nothing installed has it: a gap, rather than a box or a question mark
+                None => cut(self.face(weight), ch),
+            },
+        });
         self.glyphs.insert((weight, ch), glyph.clone());
         glyph
+    }
+
+    /// An installed face that has `ch`, from those found already or else from fontconfig.
+    fn fallback(&mut self, ch: char, weight: Weight) -> Option<Face<'_>> {
+        let has = |fallback: &Fallback| {
+            fallback.weight == weight
+                && Face::parse(&fallback.data, fallback.index)
+                    .is_ok_and(|face| face.glyph_index(ch).is_some())
+        };
+        if let Some(at) = self.fallbacks.iter().position(has) {
+            return Face::parse(&self.fallbacks[at].data, self.fallbacks[at].index).ok();
+        }
+        if self.missing.contains(&(weight, ch)) {
+            return None;
+        }
+        let found = find(ch, weight).and_then(|(path, index)| {
+            let known = self
+                .fallbacks
+                .iter()
+                .any(|f| f.weight == weight && f.path == path);
+            if known {
+                return None;
+            }
+            let file = std::fs::File::open(&path).ok()?;
+            // Safety: font files are only read, and one changing under a running app would at
+            // worst draw a wrong letter.
+            let data = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+            let index = face_for(&data, index, ch);
+            Some(Fallback {
+                weight,
+                path,
+                index,
+                data,
+            })
+        });
+        match found {
+            Some(fallback) if has(&fallback) => {
+                self.fallbacks.push(fallback);
+                let last = self.fallbacks.last()?;
+                Face::parse(&last.data, last.index).ok()
+            }
+            _ => {
+                self.missing.insert((weight, ch));
+                None
+            }
+        }
     }
 
     /// How far `ch` moves the pen, in ems.
@@ -140,6 +193,7 @@ impl Fonts {
         let triangles = match part {
             Part::Letter => &glyph.triangles,
             Part::Halo => &glyph.ring,
+            Part::Glow => &glyph.glow,
         };
         let (sin, cos) = angle.sin_cos();
         let (dx, dy) = (-glyph.advance * size / 2., size * 0.34);
@@ -153,30 +207,161 @@ impl Fonts {
             })
             .collect()
     }
+}
 
-    /// Paints what [`Self::corners`] gives; `scale` maps the layer's units to the window and
-    /// `origin` is the canvas corner.
-    #[allow(clippy::too_many_arguments)]
-    pub fn paint(
-        &mut self,
-        window: &mut Window,
-        origin: Point<Pixels>,
-        scale: f32,
-        ch: char,
-        weight: Weight,
-        place: (f32, f32, f32),
-        size: f32,
-        part: Part,
-        copies: &[(f32, f32)],
-        color: gpui::Hsla,
-    ) {
-        if color.a <= 0.004 {
-            return;
+/// Cuts `ch` from `face` into triangles, and its edge into the halo's ring.
+fn cut(face: &Face<'_>, ch: char) -> Glyph {
+    let upem = face.units_per_em() as f32;
+    let id = face.glyph_index(ch);
+    let advance = id
+        .and_then(|id| face.glyph_hor_advance(id))
+        .map_or(0.5, |advance| advance as f32 / upem);
+    let cut = |builder: PathBuilder| -> Vec<[f32; 2]> {
+        let mut outline = Outline {
+            builder,
+            scale: UNITS / upem,
+            open: false,
+        };
+        if id
+            .and_then(|id| face.outline_glyph(id, &mut outline))
+            .is_none()
+        {
+            return Vec::new();
         }
-        let corners = self.corners(ch, weight, place, size, part, copies);
-        let at = |(x, y): &(f32, f32)| point(origin.x + px(x * scale), origin.y + px(y * scale));
-        paint_triangles(window, corners.iter().map(at), color);
+        if outline.open {
+            outline.builder.close();
+        }
+        outline
+            .builder
+            .build()
+            .map(|path| {
+                path.vertices
+                    .iter()
+                    .map(|v| {
+                        [
+                            f32::from(v.xy_position.x) / UNITS,
+                            f32::from(v.xy_position.y) / UNITS,
+                        ]
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    Glyph {
+        advance,
+        triangles: cut(PathBuilder::fill()),
+        ring: cut(PathBuilder::stroke(px(RING * UNITS))),
+        glow: cut(PathBuilder::stroke(px(GLOW * UNITS))),
     }
+}
+
+/// Asks fontconfig for the installed sans face that best covers `ch`: its file and index there.
+#[cfg(target_os = "linux")]
+fn find(ch: char, weight: Weight) -> Option<(String, u32)> {
+    let code = ch as u32;
+    let lang = lang(ch).map_or(String::new(), |(lang, _)| format!(":lang={lang}"));
+    let pattern = format!(
+        "sans-serif:charset={code:x}{lang}:weight={}",
+        weight.fontconfig()
+    );
+    let out = Command::new("fc-match")
+        .args(["-f", "%{file}\n%{index}", &pattern])
+        .output()
+        .ok()?;
+    let out = String::from_utf8(out.stdout).ok()?;
+    let mut lines = out.lines();
+    let path = lines.next()?.trim().to_owned();
+    let index = lines
+        .next()
+        .and_then(|index| index.trim().parse().ok())
+        .unwrap_or(0);
+    (!path.is_empty()).then_some((path, index))
+}
+
+/// The first of the fonts Windows ships for `ch`'s script that has it: its file, and face 0.
+/// Han with kana around it is most likely Japanese; Chinese faces come after the Japanese ones.
+#[cfg(windows)]
+fn find(ch: char, weight: Weight) -> Option<(String, u32)> {
+    let fonts = std::env::var_os("WINDIR")
+        .map_or_else(
+            || std::path::PathBuf::from(r"C:\Windows"),
+            std::path::PathBuf::from,
+        )
+        .join("Fonts");
+    let bold = weight == Weight::SemiBold;
+    let files: &[&str] = match (lang(ch).map(|(lang, _)| lang), bold) {
+        (Some("ja"), false) => &["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc", "msyh.ttc"],
+        (Some("ja"), true) => &[
+            "YuGothB.ttc",
+            "meiryob.ttc",
+            "YuGothM.ttc",
+            "msyhbd.ttc",
+            "msyh.ttc",
+        ],
+        (Some("ko"), false) => &["malgun.ttf"],
+        (Some("ko"), true) => &["malgunbd.ttf", "malgun.ttf"],
+        (_, false) => &[
+            "segoeui.ttf",
+            "Nirmala.ttc",
+            "Nirmala.ttf",
+            "LeelawUI.ttf",
+            "seguisym.ttf",
+            "msyh.ttc",
+            "arial.ttf",
+        ],
+        (_, true) => &[
+            "seguisb.ttf",
+            "segoeui.ttf",
+            "NirmalaB.ttc",
+            "Nirmala.ttc",
+            "Nirmala.ttf",
+            "LeelaUIb.ttf",
+            "LeelawUI.ttf",
+            "seguisym.ttf",
+            "msyhbd.ttc",
+            "msyh.ttc",
+            "arial.ttf",
+        ],
+    };
+    files.iter().find_map(|file| {
+        let path = fonts.join(file);
+        let file = std::fs::File::open(&path).ok()?;
+        // Safety: as in `Fonts::fallback`, the file is only read.
+        let data = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+        let has = Face::parse(&data, 0).is_ok_and(|face| face.glyph_index(ch).is_some());
+        has.then(|| (path.to_string_lossy().into_owned(), 0))
+    })
+}
+
+/// The language `ch` most likely belongs to, and how a font collection names its face for it.
+/// Han is shared between languages; on a desktop showing lyrics with kana around it, Japanese.
+fn lang(ch: char) -> Option<(&'static str, &'static str)> {
+    match ch as u32 {
+        0x3000..=0x30ff | 0x31f0..=0x31ff | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xff00..=0xffef => {
+            Some(("ja", " JP"))
+        }
+        0x1100..=0x11ff | 0x3130..=0x318f | 0xac00..=0xd7af => Some(("ko", " KR")),
+        _ => None,
+    }
+}
+
+/// In a collection that has a face for each language, like Noto Sans CJK, the one named for
+/// `ch`'s language; fontconfig can rank another first, whose Han letters are drawn differently.
+fn face_for(data: &[u8], index: u32, ch: char) -> u32 {
+    let Some((_, tag)) = lang(ch) else {
+        return index;
+    };
+    let named = |at: u32| {
+        Face::parse(data, at).ok().is_some_and(|face| {
+            face.glyph_index(ch).is_some()
+                && face.names().into_iter().any(|name| {
+                    name.name_id == ttf_parser::name_id::FAMILY
+                        && name.to_string().is_some_and(|family| family.ends_with(tag))
+                })
+        })
+    };
+    let count = ttf_parser::fonts_in_collection(data).unwrap_or(1);
+    (0..count).find(|at| named(*at)).unwrap_or(index)
 }
 
 /// Paints a list of triangles, three corners each, in one colour.

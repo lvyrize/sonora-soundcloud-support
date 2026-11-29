@@ -427,6 +427,10 @@ struct Values {
     fullscreen_lyrics_scale: f32,
     romanization_scripts: RomanizationScripts,
     adaptive_menu: bool,
+    /// Kept under a new name since copies installed by the Linux script learned to update
+    /// themselves: they had it saved off, back when they could not, and now start from the
+    /// default once.
+    #[serde(rename = "check_for_updates")]
     check_updates: bool,
     /// The release channel chosen in settings, by its id. Empty follows the running build's own
     /// channel, and a copy a package manager installed ignores it.

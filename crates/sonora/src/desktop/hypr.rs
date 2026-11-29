@@ -58,12 +58,28 @@ pub fn empty(dir: &Path) -> Option<bool> {
                 .and_then(|workspace| workspace.get("id"))
                 .and_then(Value::as_i64)
                 == Some(workspace);
-            let floating = client.get("floating").and_then(Value::as_bool).unwrap_or(false);
+            let floating = client
+                .get("floating")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             // a floating window covering the screen, like many games, hides the desktop too
-            let fullscreen = client.get("fullscreen").and_then(Value::as_i64).unwrap_or(0) != 0;
-            let mapped = client.get("mapped").and_then(Value::as_bool).unwrap_or(true);
-            let hidden = client.get("hidden").and_then(Value::as_bool).unwrap_or(false);
-            on && (!floating || fullscreen) && mapped && !hidden
+            let fullscreen = client
+                .get("fullscreen")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                != 0;
+            let mapped = client
+                .get("mapped")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let hidden = client
+                .get("hidden")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            // Sonora's own window shows the lyrics already, and two views of them would share
+            // one UI thread, so it covers the desktop even floating
+            let ours = client.get("class").and_then(Value::as_str) == Some("sonora");
+            on && (!floating || fullscreen || ours) && mapped && !hidden
         })
         .count();
     Some(tiled == 0)

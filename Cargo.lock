@@ -2728,7 +2728,6 @@ dependencies = [
 [[package]]
 name = "gpui_linux"
 version = "0.1.0"
-source = "git+https://github.com/sonorahq/gpui?rev=494c588e2950ebf1ca952ef03abbc07e7f0bb3c0#494c588e2950ebf1ca952ef03abbc07e7f0bb3c0"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -2854,7 +2853,6 @@ dependencies = [
 [[package]]
 name = "gpui_wgpu"
 version = "0.1.0"
-source = "git+https://github.com/sonorahq/gpui?rev=494c588e2950ebf1ca952ef03abbc07e7f0bb3c0#494c588e2950ebf1ca952ef03abbc07e7f0bb3c0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -7347,6 +7345,7 @@ dependencies = [
  "ksni",
  "libc",
  "log",
+ "memmap2",
  "music",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",

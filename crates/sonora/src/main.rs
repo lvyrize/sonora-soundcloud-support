@@ -3,7 +3,7 @@
 mod actions;
 mod assets;
 mod console;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod desktop;
 mod dock;
 #[cfg(target_os = "macos")]
@@ -194,7 +194,7 @@ fn main() -> ExitCode {
         memory::watch(cx);
 
         open_window(cx);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         desktop::install(cx);
         let session = Sonora::global(cx).session.clone();
         session.update(cx, |session, cx| session.restore(cx));

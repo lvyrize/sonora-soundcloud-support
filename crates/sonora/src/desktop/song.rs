@@ -54,14 +54,22 @@ fn read(lines: &[LyricsLine]) -> Vec<Line> {
             continue;
         }
         let start = secs(line.start);
-        let next = lines[i + 1..]
+        let rest = &lines[i + 1..];
+        let next = rest
             .iter()
             .find(|line| sung(&line.text))
             .map(|line| secs(line.start));
+        // a blank or ♪ line straight after marks where the singing stops
+        let pause = rest
+            .first()
+            .filter(|line| !sung(&line.text))
+            .map(|line| secs(line.start))
+            .filter(|pause| *pause > start + 0.2);
         let end = line
             .sung_end()
             .map(secs)
             .filter(|end| *end > start + 0.2)
+            .or(pause)
             .or(next.map(|next| (next - 0.15).min(start + 8.)))
             .unwrap_or(start + 4.)
             .max(start + 0.4);
@@ -86,7 +94,11 @@ fn read(lines: &[LyricsLine]) -> Vec<Line> {
             .filter(|lane| sung(&lane.text))
             .flat_map(|lane| {
                 let from = secs(lane.start);
-                spread(&lane.text, from, lane.end.map(secs).unwrap_or(end).max(from + 0.6))
+                spread(
+                    &lane.text,
+                    from,
+                    lane.end.map(secs).unwrap_or(end).max(from + 0.6),
+                )
             })
             .collect();
         out.push(Line {

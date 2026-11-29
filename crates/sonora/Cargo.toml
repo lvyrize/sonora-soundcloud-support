@@ -38,9 +38,13 @@ image.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 serde_json.workspace = true
-ttf-parser = "0.25"
 ksni.workspace = true
 zbus.workspace = true
+
+# the desktop lyrics
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
+ttf-parser = "0.25"
+memmap2 = "0.9"
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 tray-icon.workspace = true

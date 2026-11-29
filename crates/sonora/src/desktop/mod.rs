@@ -1,22 +1,28 @@
-//! Desktop lyrics: while the focused Hyprland workspace has nothing tiled on it, the playing
-//! song's lyrics move across the desktop on a layer under every window. The layer only exists
-//! while it can be seen; going to a busy workspace closes it and frees what it held.
+//! Desktop lyrics: while the desktop shows, the playing song's lyrics move across it on a layer
+//! under every window. On Hyprland the desktop shows when the focused workspace has nothing tiled
+//! on it, on Windows when no window covers much of the main screen. The layer only exists while
+//! it can be seen; covering the desktop closes it and frees what it held.
 //!
 //! Settings → Lyrics turns it off and on; `SONORA_DESKTOP_LYRICS=0` keeps it off whatever the
 //! setting says.
 
+mod ear;
 mod font;
+#[cfg(target_os = "linux")]
 mod hypr;
-mod sides;
-mod song;
 #[cfg(test)]
 mod preview;
+mod sides;
+mod song;
+#[cfg(windows)]
+mod win;
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 
 use futures::StreamExt as _;
+#[cfg(target_os = "linux")]
 use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer as ShellLayer, LayerShellOptions};
 use gpui::{
     App, AppContext as _, Bounds, Context, FontWeight, IntoElement, ParentElement as _, Pixels,
@@ -26,6 +32,7 @@ use gpui::{
 use state::{PlaybackState, Sonora};
 use ui::ActiveTheme as _;
 
+use ear::Ear;
 use font::{Fonts, Part, Weight};
 use sides::{Mark, Pace, Sides};
 use song::Song;
@@ -34,14 +41,19 @@ pub fn install(cx: &mut App) {
     if std::env::var_os("SONORA_DESKTOP_LYRICS").is_some_and(|value| value == "0") {
         return;
     }
-    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        return;
-    }
-    let Some(sockets) = hypr::sockets() else {
-        return;
-    };
     let (sender, mut workspaces) = futures::channel::mpsc::unbounded();
-    hypr::watch(sockets, sender);
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return;
+        }
+        let Some(sockets) = hypr::sockets() else {
+            return;
+        };
+        hypr::watch(sockets, sender);
+    }
+    #[cfg(windows)]
+    win::watch(sender);
 
     let desk = cx.new(|_| Desk {
         empty: false,
@@ -121,6 +133,7 @@ fn open(cx: &mut App) -> Option<WindowHandle<Lyrics>> {
             is_resizable: false,
             app_id: Some("sonora-desktop-lyrics".into()),
             window_background: WindowBackgroundAppearance::Transparent,
+            #[cfg(target_os = "linux")]
             kind: WindowKind::LayerShell(LayerShellOptions {
                 namespace: "sonora-desktop-lyrics".into(),
                 layer: ShellLayer::Bottom,
@@ -128,6 +141,12 @@ fn open(cx: &mut App) -> Option<WindowHandle<Lyrics>> {
                 keyboard_interactivity: KeyboardInteractivity::None,
                 ..Default::default()
             }),
+            // a borderless tool window; `win::settle` then puts it under the others and lets
+            // clicks through
+            #[cfg(windows)]
+            kind: WindowKind::PopUp,
+            #[cfg(windows)]
+            is_minimizable: false,
             ..Default::default()
         },
         |window, cx| cx.new(|cx| Lyrics::new(window, cx)),
@@ -151,8 +170,25 @@ struct Lyrics {
     last: Instant,
     aspect: f32,
     wake: Option<gpui::Task<()>>,
+    /// Listens for the drop while a song plays; see [`ear`].
+    ear: Ear,
+    listen: Option<Listen>,
     _watch: Vec<Subscription>,
 }
+
+/// The spectrum the ear reads, held open only while the layer is up and a song plays.
+struct Listen {
+    spectrum: music::Spectrum,
+    _listening: music::Listening,
+    _ticks: gpui::Task<()>,
+    /// The song it listens to, and the last tick's clock and playback time.
+    key: String,
+    last: Instant,
+    t: f32,
+}
+
+/// How often the ear reads the spectrum, which renews about every 43 ms.
+const EAR_TICK: std::time::Duration = std::time::Duration::from_millis(30);
 
 impl Lyrics {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -163,7 +199,10 @@ impl Lyrics {
             cx.observe(&lyrics, |_, _, cx| cx.notify()),
         ];
         // Clicks go straight through to the desktop and any widgets on it.
+        #[cfg(target_os = "linux")]
         window.set_input_region(Some(&[]));
+        #[cfg(windows)]
+        win::settle(window);
         let viewport = window.viewport_size();
         let aspect = aspect_of(viewport);
         Self {
@@ -174,7 +213,76 @@ impl Lyrics {
             last: Instant::now(),
             aspect,
             wake: None,
+            ear: Ear::default(),
+            listen: None,
             _watch: watch,
+        }
+    }
+
+    /// Starts or stops listening for the drop as playback starts, stops or moves to another song.
+    fn tune(&mut self, playing: Option<(&str, f32)>, cx: &mut Context<Self>) {
+        let same = match (&self.listen, playing) {
+            (Some(listen), Some((key, _))) => listen.key == key,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        self.listen = None;
+        self.ear.reset();
+        let Some((key, t)) = playing else {
+            return;
+        };
+        // another device playing has no spectrum here, and then nothing listens
+        let Some(spectrum) = Sonora::global(cx).playback.read(cx).spectrum(cx) else {
+            return;
+        };
+        let ticks = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(EAR_TICK).await;
+                if this.update(cx, |lyrics, cx| lyrics.tick(cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        self.listen = Some(Listen {
+            _listening: spectrum.listen(),
+            spectrum,
+            _ticks: ticks,
+            key: key.to_owned(),
+            last: Instant::now(),
+            t,
+        });
+    }
+
+    /// One look at the spectrum; a drop or a kick goes to the lines, and draws a frame.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let Self {
+            listen: Some(listen),
+            ear,
+            ..
+        } = self
+        else {
+            return;
+        };
+        let now = Instant::now();
+        let dt = (now - listen.last).as_secs_f32();
+        listen.last = now;
+        let t = Sonora::global(cx)
+            .playback
+            .read(cx)
+            .live_position()
+            .as_secs_f32();
+        // a jump within the song starts the listening over, since what came before is elsewhere
+        if (t - listen.t - dt).abs() > 1. {
+            ear.reset();
+        }
+        listen.t = t;
+        if let Some(heard) = ear.hear(&listen.spectrum.bands(), dt) {
+            log::debug!("desktop lyrics: heard {heard:?} at {t:.2}s");
+            self.sides.hear(t, heard);
+            cx.notify();
         }
     }
 
@@ -189,7 +297,10 @@ impl Lyrics {
             false => playback.shown_time(cx).0,
         };
         let playing = !own || matches!(playback.state(), PlaybackState::Playing);
-        let id = track.id.clone().unwrap_or_else(|| format!("{}|{}", track.name, track.artists));
+        let id = track
+            .id
+            .clone()
+            .unwrap_or_else(|| format!("{}|{}", track.name, track.artists));
         let lyrics = sonora.lyrics.read(cx);
         let hit = match lyrics.following() == track.id.as_deref() {
             true => lyrics.current(),
@@ -234,12 +345,18 @@ impl Render for Lyrics {
             self.sides = Sides::new(aspect);
         }
         let read = self.read(cx);
+        let playing = read
+            .as_ref()
+            .filter(|(_, _, playing)| *playing)
+            .map(|(song, t, _)| (song.key.clone(), *t));
+        self.tune(playing.as_ref().map(|(key, t)| (key.as_str(), *t)), cx);
         let (marks, pace) = match (&self.fonts, read) {
             (Some(fonts), Some((song, t, playing))) => {
                 let mut fonts = fonts.borrow_mut();
                 let text = window.text_system().clone();
                 let mut measure = |line: &str, weight: Weight| measure(&text, line, weight);
-                self.sides.step(&mut fonts, &mut measure, &song, t, dt, playing)
+                self.sides
+                    .step(&mut fonts, &mut measure, &song, t, dt, playing)
             }
             _ => (Vec::new(), Pace::Still),
         };
@@ -254,30 +371,38 @@ impl Render for Lyrics {
         // a new frame plan replaces the old one, so a long wait never holds up a jump or a skip
         self.wake = wait.map(|ms| {
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(std::time::Duration::from_millis(ms)).await;
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(ms))
+                    .await;
                 this.update(cx, |_, cx| cx.notify()).ok();
             })
         });
         let (color, shade) = (cx.theme().foreground, cx.theme().background);
         let fonts = self.fonts.clone();
         let scale = f32::from(viewport.height) / sides::H;
-        div()
-            .size_full()
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        let Some(fonts) = fonts else {
-                            return;
-                        };
-                        let mut fonts = fonts.borrow_mut();
-                        for mark in marks {
-                            paint(&mut fonts, window, bounds.origin, scale, (color, shade), mark);
-                        }
-                    },
-                )
-                .size_full(),
+        div().size_full().child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let Some(fonts) = fonts else {
+                        return;
+                    };
+                    let mut fonts = fonts.borrow_mut();
+                    let rest = paint_letters(
+                        &mut fonts,
+                        window,
+                        bounds.origin,
+                        scale,
+                        (color, shade),
+                        marks,
+                    );
+                    for mark in rest {
+                        paint(window, bounds.origin, scale, color, mark);
+                    }
+                },
             )
+            .size_full(),
+        )
     }
 }
 
@@ -314,33 +439,88 @@ fn measure(text: &gpui::WindowTextSystem, line: &str, weight: Weight) -> Vec<f32
 /// it falls off like a shadow.
 const HALO: (f32, f32) = (0., 0.7);
 
+/// One layer of a letter: the part, where it sits, whether it takes the text colour, and how
+/// strongly it shows.
+type Layer = (Part, [(f32, f32); 1], bool, f32);
+
 /// How a letter is drawn, back to front: which part, where, whether in the theme's text colour
 /// (else its background colour), and how strongly.
-fn letter(size: f32, alpha: f32) -> [(Part, [(f32, f32); 1], bool, f32); 2] {
+fn letter(size: f32, alpha: f32) -> [Layer; 3] {
     let k = size / 24.;
     [
-        (Part::Halo, [(HALO.0 * k, HALO.1 * k)], false, 0.32 * alpha),
+        (
+            Part::Glow,
+            [(HALO.0 * k, HALO.1 * 1.6 * k)],
+            false,
+            0.14 * alpha,
+        ),
+        (Part::Halo, [(HALO.0 * k, HALO.1 * k)], false, 0.36 * alpha),
         (Part::Letter, [(0., 0.)], true, alpha),
     ]
 }
 
-fn paint(
+/// How finely a letter's strength is told apart when letters are painted together: steps of
+/// about two percent, finer than a fade shows.
+const STRENGTHS: f32 = 48.;
+
+/// Paints every letter, a few paths in all rather than two for each letter: letters of the same
+/// colour and strength go into one path, halos under all of them. Every path is work for the
+/// UI thread the app's own window shares. Hands back the marks that aren't letters.
+fn paint_letters(
     fonts: &mut Fonts,
     window: &mut Window,
     origin: Point<Pixels>,
     scale: f32,
     (color, shade): (gpui::Hsla, gpui::Hsla),
-    mark: Mark,
-) {
+    marks: Vec<Mark>,
+) -> Vec<Mark> {
+    let at = |(x, y): (f32, f32)| point(origin.x + px(x * scale), origin.y + px(y * scale));
+    let mut halos: std::collections::BTreeMap<u8, Vec<Point<Pixels>>> = Default::default();
+    let mut inks: std::collections::BTreeMap<u8, Vec<Point<Pixels>>> = Default::default();
+    let mut rest = Vec::new();
+    for mark in marks {
+        let Mark::Glyph {
+            ch,
+            weight,
+            x,
+            y,
+            angle,
+            size,
+            alpha,
+        } = mark
+        else {
+            rest.push(mark);
+            continue;
+        };
+        for (part, copies, ink, alpha) in letter(size, alpha.clamp(0., 1.)) {
+            let strength = (alpha * STRENGTHS).round() as u8;
+            if strength == 0 {
+                continue;
+            }
+            let corners = fonts.corners(ch, weight, (x, y, angle), size, part, &copies);
+            let batch = if ink { &mut inks } else { &mut halos };
+            batch
+                .entry(strength)
+                .or_default()
+                .extend(corners.into_iter().map(at));
+        }
+    }
+    for (batches, color) in [(halos, shade), (inks, color)] {
+        for (strength, corners) in batches {
+            font::paint_triangles(
+                window,
+                corners.into_iter(),
+                color.opacity(strength as f32 / STRENGTHS),
+            );
+        }
+    }
+    rest
+}
+
+fn paint(window: &mut Window, origin: Point<Pixels>, scale: f32, color: gpui::Hsla, mark: Mark) {
     let at = |x: f32, y: f32| point(origin.x + px(x * scale), origin.y + px(y * scale));
     match mark {
-        Mark::Glyph { ch, weight, x, y, angle, size, alpha } => {
-            let alpha = alpha.clamp(0., 1.);
-            for (part, copies, ink, alpha) in letter(size, alpha) {
-                let color = if ink { color } else { shade };
-                fonts.paint(window, origin, scale, ch, weight, (x, y, angle), size, part, &copies, color.opacity(alpha));
-            }
-        }
+        Mark::Glyph { .. } => {}
         Mark::Dot { x, y, r, alpha } => {
             if alpha <= 0.004 {
                 return;
@@ -356,7 +536,11 @@ fn paint(
             let corners = ring.windows(2).flat_map(|pair| [centre, pair[0], pair[1]]);
             font::paint_triangles(window, corners, color.opacity(alpha));
         }
-        Mark::Trail { points, width, alpha } => {
+        Mark::Trail {
+            points,
+            width,
+            alpha,
+        } => {
             if points.len() < 2 || alpha <= 0.004 {
                 return;
             }
@@ -369,7 +553,13 @@ fn paint(
                 window.paint_path(path, color.opacity(alpha));
             }
         }
-        Mark::Ring { x, y, r, width, alpha } => {
+        Mark::Ring {
+            x,
+            y,
+            r,
+            width,
+            alpha,
+        } => {
             if alpha <= 0.004 {
                 return;
             }
@@ -377,10 +567,18 @@ fn paint(
             let (outer, inner) = ((r + width / 2.) * scale, (r - width / 2.).max(0.) * scale);
             let edge = |radius: f32, i: usize| {
                 let a = i as f32 / 72. * std::f32::consts::TAU;
-                point(centre.x + px(radius * a.cos()), centre.y + px(radius * a.sin()))
+                point(
+                    centre.x + px(radius * a.cos()),
+                    centre.y + px(radius * a.sin()),
+                )
             };
             let corners = (0..72).flat_map(|i| {
-                let (a, b, c, d) = (edge(outer, i), edge(outer, i + 1), edge(inner, i), edge(inner, i + 1));
+                let (a, b, c, d) = (
+                    edge(outer, i),
+                    edge(outer, i + 1),
+                    edge(inner, i),
+                    edge(inner, i + 1),
+                );
                 [a, b, c, b, d, c]
             });
             font::paint_triangles(window, corners, color.opacity(alpha));
