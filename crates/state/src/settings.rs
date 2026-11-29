@@ -420,6 +420,9 @@ struct Values {
     karaoke_lyrics: bool,
     blur_lyrics: bool,
     romanized_lyrics: bool,
+    /// Whether the playing song's lyrics show on the desktop while a workspace is empty, where
+    /// the desktop allows it.
+    desktop_lyrics: bool,
     panel_lyrics_scale: f32,
     fullscreen_lyrics_scale: f32,
     romanization_scripts: RomanizationScripts,
@@ -623,6 +626,7 @@ impl Default for Values {
             karaoke_lyrics: true,
             blur_lyrics: true,
             romanized_lyrics: true,
+            desktop_lyrics: true,
             panel_lyrics_scale: DEFAULT_LYRICS_SCALE,
             fullscreen_lyrics_scale: DEFAULT_LYRICS_SCALE,
             romanization_scripts: RomanizationScripts::default(),
@@ -1132,6 +1136,10 @@ impl AppSettings {
 
     pub fn romanized_lyrics(&self) -> bool {
         self.values.romanized_lyrics
+    }
+
+    pub fn desktop_lyrics(&self) -> bool {
+        self.values.desktop_lyrics
     }
 
     pub fn panel_lyrics_scale(&self) -> f32 {
@@ -1709,6 +1717,11 @@ impl AppSettings {
 
     pub fn set_romanized_lyrics(&mut self, romanized: bool, cx: &mut Context<Self>) {
         self.values.romanized_lyrics = romanized;
+        self.schedule_save(cx);
+    }
+
+    pub fn set_desktop_lyrics(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.values.desktop_lyrics = on;
         self.schedule_save(cx);
     }
 

@@ -37,6 +37,8 @@ image.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
+serde_json.workspace = true
+ttf-parser = "0.25"
 ksni.workspace = true
 zbus.workspace = true
 

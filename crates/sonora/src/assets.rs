@@ -27,6 +27,12 @@ impl Assets {
     }
 }
 
+/// A bundled font file's bytes, by its asset path such as `fonts/Inter-Bold.ttf`.
+#[cfg(target_os = "linux")]
+pub fn font(path: &str) -> Option<&'static [u8]> {
+    FONTS.iter().find(|(name, _)| *name == path).map(|(_, bytes)| *bytes)
+}
+
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         if path == APP_ICON {

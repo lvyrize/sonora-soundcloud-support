@@ -25,14 +25,14 @@ pub(super) struct DraggedSource {
 
 impl SettingsView {
     pub(super) fn lyrics_groups(&self) -> Vec<Group> {
+        let mut display = vec![Slot::Karaoke, Slot::BlurLyrics, Slot::Romanized];
+        // The desktop lyrics are drawn on Linux desktops, so the switch shows only there.
+        if cfg!(target_os = "linux") {
+            display.push(Slot::DesktopLyrics);
+        }
+        display.extend([Slot::PanelLyricsSize, Slot::FullscreenLyricsSize]);
         vec![
-            Group::new("settings-group-display", "icons/mic-vocal.svg").rows([
-                Slot::Karaoke,
-                Slot::BlurLyrics,
-                Slot::Romanized,
-                Slot::PanelLyricsSize,
-                Slot::FullscreenLyricsSize,
-            ]),
+            Group::new("settings-group-display", "icons/mic-vocal.svg").rows(display),
             Group::new("settings-group-sources", "icons/list-music.svg")
                 .rows([Slot::LyricsSources, Slot::LyricsForLocal]),
         ]
@@ -355,6 +355,21 @@ impl SettingsView {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.settings
                         .update(cx, |settings, cx| settings.set_blur_lyrics(!on, cx));
+                }))
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn desktop_lyrics_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let on = self.settings.read(cx).desktop_lyrics();
+
+        self.row(
+            t!("settings-desktop-lyrics"),
+            Switch::new("desktop-lyrics", on)
+                .name(t!("settings-desktop-lyrics"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.settings
+                        .update(cx, |settings, cx| settings.set_desktop_lyrics(!on, cx));
                 }))
                 .into_any_element(),
         )

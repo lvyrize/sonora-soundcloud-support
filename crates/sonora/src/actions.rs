@@ -21,7 +21,12 @@ pub fn register(lingers: bool, cx: &mut App) {
     cx.on_action(|_: &ShowAll, cx: &mut App| cx.unhide_other_apps());
 
     cx.on_window_closed(move |cx, _| {
-        if !cx.windows().is_empty() {
+        // the desktop lyrics layer doesn't keep the app open on its own
+        let main = cx
+            .windows()
+            .iter()
+            .any(|window| window.downcast::<views::Root>().is_some());
+        if main {
             return;
         }
         let close_to_tray = Sonora::global(cx).settings.read(cx).close_to_tray();

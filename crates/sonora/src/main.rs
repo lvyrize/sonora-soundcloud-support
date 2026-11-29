@@ -3,6 +3,8 @@
 mod actions;
 mod assets;
 mod console;
+#[cfg(target_os = "linux")]
+mod desktop;
 mod dock;
 #[cfg(target_os = "macos")]
 mod gestures;
@@ -192,6 +194,8 @@ fn main() -> ExitCode {
         memory::watch(cx);
 
         open_window(cx);
+        #[cfg(target_os = "linux")]
+        desktop::install(cx);
         let session = Sonora::global(cx).session.clone();
         session.update(cx, |session, cx| session.restore(cx));
 
@@ -287,7 +291,9 @@ fn destination(linked: &Linked) -> Option<Destination> {
 }
 
 fn show_window(cx: &mut App) {
-    match cx.windows().first() {
+    // the desktop lyrics layer is a window too, so look for the app's own
+    let main = cx.windows().into_iter().find(|window| window.downcast::<Root>().is_some());
+    match main {
         Some(window) => {
             window
                 .update(cx, |_, window, _| window.activate_window())
