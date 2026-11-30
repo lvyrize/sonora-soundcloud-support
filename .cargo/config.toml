@@ -1,6 +1,15 @@
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 
+# Link the Microsoft C/C++ runtime into the exe. Without this sonora.exe needs VCRUNTIME140.dll,
+# VCRUNTIME140_1.dll and MSVCP140.dll, which a fresh Windows install does not have, so it would not
+# start until the user installed the Visual C++ Redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
 [alias]
 prof = "run --release --package sonora --features profiler"
 prober = "run --package probe --example lyrics-prober --"
